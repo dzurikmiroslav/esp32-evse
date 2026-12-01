@@ -10,6 +10,11 @@ extern pilot_voltage_t pilot_mock_up_voltage;
 
 extern bool pilot_mock_down_voltage_n12;
 
+// next pilot_mock_glitch_count measurements return pilot_mock_glitch_voltage (disturbed measurement)
+extern pilot_voltage_t pilot_mock_glitch_voltage;
+
+extern int pilot_mock_glitch_count;
+
 typedef enum {
     PILOT_MOCK_STATE_HIGH,
     PILOT_MOCK_STATE_LOW,
