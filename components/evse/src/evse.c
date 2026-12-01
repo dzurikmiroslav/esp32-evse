@@ -26,6 +26,10 @@
 #define C1_D1_AC_RELAY_WAIT_TIME 6000   // 6sec
 #define TEMP_THRESHOLD_MIN       40
 #define TEMP_THRESHOLD_MAX       80
+#define PILOT_CONFIRM_TIME       20      // 20ms
+#define RELAY_CYCLING_COUNT      5       // max relay switch on...
+#define RELAY_CYCLING_TIME       60000   // ...within 60sec
+#define RELAY_CYCLING_WAIT_TIME  300000  // 5min
 
 #define NVS_NAMESPACE                   "evse"
 #define NVS_MAX_CHARGING_CURRENT        "max_chrg_curr"
@@ -104,6 +108,16 @@ static enum pilot_state_e pilot_state = PILOT_STATE_12V;
 
 static bool socket_lock_locked = false;
 
+static pilot_voltage_t confirmed_pilot_voltage = PILOT_VOLTAGE_12;
+
+static bool ac_relay_state = false;
+
+static TickType_t relay_on_ticks[RELAY_CYCLING_COUNT];  // last relay switch on times
+
+static uint8_t relay_on_index = 0;  // oldest entry of relay_on_ticks
+
+static uint8_t relay_on_count = 0;  // valid entries of relay_on_ticks
+
 // timeout helper to improve readability, should probably go to a separate header if needed elsewhere
 // set a timeout value in ms
 static inline void set_timeout(TickType_t* to, uint32_t ms)
@@ -124,7 +138,11 @@ static void set_error_bits(uint32_t bits)
 {
     error |= bits;
     if (bits & EVSE_ERR_AUTO_CLEAR_BITS) {
-        set_timeout(&error_wait_to, ERROR_WAIT_TIME);
+        // a later error does not shorten the longer wait time of the relay cycling error
+        TickType_t to = xTaskGetTickCount() + pdMS_TO_TICKS((bits & EVSE_ERR_RELAY_CYCLING_BIT) ? RELAY_CYCLING_WAIT_TIME : ERROR_WAIT_TIME);
+        if (error_wait_to == 0 || (int32_t)(to - error_wait_to) > 0) {
+            error_wait_to = to;
+        }
     }
 }
 
@@ -134,6 +152,45 @@ static void clear_error_bits(uint32_t bits)
     error &= ~bits;
 
     error_cleared |= has_error && error == 0;
+}
+
+// a changed pilot voltage is used only when a second measurement, PILOT_CONFIRM_TIME later, confirms it,
+// so a single disturbed measurement (e.g. when the relay switches) does not change the state
+static void measure_pilot(pilot_voltage_t* up_voltage, bool* down_voltage_n12)
+{
+    pilot_voltage_t measured;
+    pilot_measure(&measured, down_voltage_n12);
+
+    if (measured != confirmed_pilot_voltage) {
+        vTaskDelay(pdMS_TO_TICKS(PILOT_CONFIRM_TIME));
+
+        pilot_voltage_t remeasured;
+        pilot_measure(&remeasured, down_voltage_n12);
+        if (remeasured == measured) {
+            confirmed_pilot_voltage = measured;
+        }
+    }
+
+    *up_voltage = confirmed_pilot_voltage;
+}
+
+static void set_ac_relay(bool state)
+{
+    if (state && !ac_relay_state) {
+        relay_on_ticks[relay_on_index] = xTaskGetTickCount();
+        relay_on_index = (relay_on_index + 1) % RELAY_CYCLING_COUNT;
+        if (relay_on_count < RELAY_CYCLING_COUNT) {
+            relay_on_count++;
+        }
+    }
+    ac_relay_state = state;
+    ac_relay_set_state(state);
+}
+
+// relay switched on RELAY_CYCLING_COUNT times within RELAY_CYCLING_TIME
+static bool is_relay_cycling(void)
+{
+    return relay_on_count == RELAY_CYCLING_COUNT && xTaskGetTickCount() - relay_on_ticks[relay_on_index] < pdMS_TO_TICKS(RELAY_CYCLING_TIME);
 }
 
 static void set_pilot(enum pilot_state_e state)
@@ -190,7 +247,7 @@ static void enter_new_state(evse_state_t state_to_enter)
     case EVSE_STATE_E:
     case EVSE_STATE_F:
         set_pilot(state_to_enter == EVSE_STATE_A ? PILOT_STATE_12V : PILOT_STATE_N12V);
-        ac_relay_set_state(false);
+        set_ac_relay(false);
         c1_d1_ac_relay_wait_to = 0;
         set_socket_lock(false);
         authorized = false;
@@ -202,7 +259,7 @@ static void enter_new_state(evse_state_t state_to_enter)
         break;
     case EVSE_STATE_B1:
         set_pilot(PILOT_STATE_12V);
-        ac_relay_set_state(false);
+        set_ac_relay(false);
         c1_d1_ac_relay_wait_to = 0;
         set_socket_lock(true);
         perform_rcm_selftest();
@@ -213,7 +270,7 @@ static void enter_new_state(evse_state_t state_to_enter)
         break;
     case EVSE_STATE_B2:
         set_pilot(PILOT_STATE_PWM);
-        ac_relay_set_state(false);
+        set_ac_relay(false);
         break;
     case EVSE_STATE_C1:
     case EVSE_STATE_D1:
@@ -223,7 +280,7 @@ static void enter_new_state(evse_state_t state_to_enter)
     case EVSE_STATE_C2:
     case EVSE_STATE_D2:
         set_pilot(PILOT_STATE_PWM);
-        ac_relay_set_state(true);
+        set_ac_relay(true);
         break;
     }
 }
@@ -325,11 +382,12 @@ void evse_process(void)
 {
     static evse_state_t prev_state = EVSE_STATE_A;
 
-    xSemaphoreTake(mutex, portMAX_DELAY);
-
+    // outside of the mutex, confirming a changed pilot voltage waits PILOT_CONFIRM_TIME
     pilot_voltage_t pilot_voltage;
     bool pilot_down_voltage_n12;
-    pilot_measure(&pilot_voltage, &pilot_down_voltage_n12);
+    measure_pilot(&pilot_voltage, &pilot_down_voltage_n12);
+
+    xSemaphoreTake(mutex, portMAX_DELAY);
 
     if (is_expired(&error_wait_to)) {
         clear_error_bits(EVSE_ERR_AUTO_CLEAR_BITS);
@@ -407,7 +465,7 @@ void evse_process(void)
             }
             if (is_expired(&c1_d1_ac_relay_wait_to)) {
                 ESP_LOGW(TAG, "Force switch off ac relay");
-                ac_relay_set_state(false);
+                set_ac_relay(false);
                 if (!available) {
                     state = EVSE_STATE_F;
                     break;
@@ -449,7 +507,7 @@ void evse_process(void)
             }
             if (is_expired(&c1_d1_ac_relay_wait_to)) {
                 ESP_LOGW(TAG, "Force switch off ac relay");
-                ac_relay_set_state(false);
+                set_ac_relay(false);
                 if (!available) {
                     state = EVSE_STATE_F;
                     break;
@@ -486,6 +544,12 @@ void evse_process(void)
 
         if (reached_limit > 0 && evse_state_is_charging(state)) {
             ESP_LOGI(TAG, "Reached limit %d", reached_limit);
+        }
+
+        // protect the relay against switching on and off too fast (e.g. pilot voltage at a level threshold)
+        if (evse_state_is_charging(state) && !ac_relay_state && is_relay_cycling()) {
+            ESP_LOGW(TAG, "Relay switched on %d times within %ds, not again", RELAY_CYCLING_COUNT, RELAY_CYCLING_TIME / 1000);
+            set_error_bits(EVSE_ERR_RELAY_CYCLING_BIT);
         }
     }
 
@@ -564,6 +628,10 @@ void evse_reset(void)
     cable_max_current = 63;
     pilot_state = PILOT_STATE_12V;
     socket_lock_locked = false;
+    confirmed_pilot_voltage = PILOT_VOLTAGE_12;
+    ac_relay_state = false;
+    relay_on_index = 0;
+    relay_on_count = 0;
 }
 
 evse_state_t evse_get_state(void)
