@@ -160,6 +160,11 @@ void wifi_get_static_dns(char* value, size_t value_size);
 
 esp_err_t wifi_set_static_config(bool enabled, const char* ip, const char* gateway, const char* netmask, const char* dns);
 
+/**
+ * @brief Renew the DHCP lease of STA, when it has one, so the options of the new lease are applied (e.g. NTP server)
+ */
+void wifi_sta_renew_dhcp(void);
+
 bool wifi_is_ap_enabled(void);
 
 bool wifi_is_sta_enabled(void);

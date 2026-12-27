@@ -11,6 +11,7 @@
 #include <time.h>
 
 #include "evse.h"
+#include "wifi.h"
 
 #define NVS_NAMESPACE     "scheduler"
 #define NVS_NTP_ENABLED   "ntp_en"
@@ -33,7 +34,7 @@ static SemaphoreHandle_t mutex;
 
 static TimerHandle_t timer = NULL;
 
-static char ntp_server[64];  // if renew_servers_after_new_IP = false, will be used static string reference
+static char ntp_server[64];  // SNTP keeps a reference to this string
 
 static uint8_t schedule_count = 0;
 
@@ -74,6 +75,41 @@ void ntp_sync_cb(struct timeval* tv)
     ESP_LOGI(TAG, "NTP sync: %s", buf);
 
     scheduler_execute_schedules();
+}
+
+static esp_err_t ntp_start(bool from_dhcp)
+{
+    esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG(ntp_server);
+    config.sync_cb = ntp_sync_cb;
+    // without server only the server from DHCP is used
+    config.num_of_servers = ntp_server[0] != '\0' ? 1 : 0;
+
+    // forget the server of the previous config, also the one from DHCP
+    esp_sntp_setserver(0, NULL);
+
+#ifdef CONFIG_LWIP_DHCP_GET_NTP_SRV
+    // the server from DHCP (option 42) replaces the configured server, when the DHCP server sends one
+    config.server_from_dhcp = from_dhcp;
+    if (!from_dhcp) {
+        // esp_netif_sntp_init() only enables it
+        esp_sntp_servermode_dhcp(false);
+    }
+#else
+    if (from_dhcp) {
+        ESP_LOGW(TAG, "NTP server from DHCP not available, enable CONFIG_LWIP_DHCP_GET_NTP_SRV");
+    }
+#endif
+
+    esp_err_t ret = esp_netif_sntp_init(&config);
+
+#ifdef CONFIG_LWIP_DHCP_GET_NTP_SRV
+    if (ret == ESP_OK && from_dhcp) {
+        // the server is taken from the next DHCP lease, renew the current one
+        wifi_sta_renew_dhcp();
+    }
+#endif
+
+    return ret;
 }
 
 static uint32_t ms_to_next_hour(void)
@@ -168,15 +204,13 @@ void scheduler_init(void)
 
     if (scheduler_is_ntp_enabled()) {
         scheduler_get_ntp_server(ntp_server, sizeof(ntp_server));
+        bool from_dhcp = scheduler_is_ntp_from_dhcp();
 
-        esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG(ntp_server);
-        config.sync_cb = ntp_sync_cb;
-
-        esp_err_t ret = esp_netif_sntp_init(&config);
+        esp_err_t ret = ntp_start(from_dhcp);
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "NTP init return %s", esp_err_to_name(ret));
         } else {
-            ESP_LOGI(TAG, "NTP enabled, server '%s', from DHCP %s", ntp_server, scheduler_is_ntp_from_dhcp() ? "yes" : "no");
+            ESP_LOGI(TAG, "NTP enabled, server '%s', from DHCP %s", ntp_server, from_dhcp ? "yes" : "no");
         }
     } else {
         ESP_LOGI(TAG, "NTP disabled");
@@ -281,10 +315,7 @@ esp_err_t scheduler_set_ntp_config(bool enabled, const char* server, bool from_d
     esp_netif_sntp_deinit();
     if (enabled) {
         strlcpy(ntp_server, server, sizeof(ntp_server));
-        esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG(ntp_server);
-        config.sync_cb = ntp_sync_cb;
-        config.renew_servers_after_new_IP = from_dhcp;
-        ret = esp_netif_sntp_init(&config);
+        ret = ntp_start(from_dhcp);
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "SNTP init return %s", esp_err_to_name(ret));
         } else {

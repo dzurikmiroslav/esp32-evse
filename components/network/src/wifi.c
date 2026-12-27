@@ -4,7 +4,9 @@
 #include <esp_log.h>
 #include <esp_mac.h>
 #include <esp_netif.h>
+#include <esp_netif_net_stack.h>
 #include <esp_wifi.h>
+#include <lwip/dhcp.h>
 #include <nvs.h>
 #include <string.h>
 #include <sys/param.h>
@@ -554,6 +556,31 @@ esp_err_t wifi_set_static_config(bool enabled, const char* ip, const char* gatew
     nvs_set_blob(nvs, NVS_STATIC_DNS, &dns_addr, sizeof(esp_ip4_addr_t));
 
     return ESP_OK;
+}
+
+static esp_err_t dhcp_renew_api(void* ctx)
+{
+    struct netif* netif = esp_netif_get_netif_impl((esp_netif_t*)ctx);
+    return netif != NULL && dhcp_renew(netif) == ERR_OK ? ESP_OK : ESP_FAIL;
+}
+
+void wifi_sta_renew_dhcp(void)
+{
+    esp_netif_dhcp_status_t dhcp_status;
+    if (esp_netif_dhcpc_get_status(sta_netif, &dhcp_status) != ESP_OK || dhcp_status != ESP_NETIF_DHCP_STARTED) {
+        return;  // static IP
+    }
+
+    esp_netif_ip_info_t ip_info;
+    if (esp_netif_get_ip_info(sta_netif, &ip_info) != ESP_OK || ip_info.ip.addr == 0) {
+        return;  // no lease yet, the options come with the first one
+    }
+
+    ESP_LOGI(TAG, "Renew DHCP lease");
+    esp_err_t err = esp_netif_tcpip_exec(dhcp_renew_api, sta_netif);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Renew DHCP lease failed (%s)", esp_err_to_name(err));
+    }
 }
 
 bool wifi_is_ap_enabled(void)
