@@ -23,6 +23,7 @@ TEST_SETUP(evse)
     // EV:
     pilot_mock_up_voltage = PILOT_VOLTAGE_12;
     pilot_mock_down_voltage_n12 = false;
+    pilot_mock_glitch_count = 0;
     energy_meter_mock_power = 0;
     energy_meter_mock_charging_time = 0;
     energy_meter_mock_consumption = 0;
@@ -1007,6 +1008,176 @@ TEST(evse, under_power_limit_change)
     TEST_ASSERT_TRUE(ac_relay_mock_state);
 }
 
+TEST(evse, pilot_disturbed_measurement)
+{
+    /**
+     * EV connect
+     * A -> B2
+     */
+    ev_connect_sequence();
+    pilot_mock_down_voltage_n12 = true;
+
+    /**
+     * Single disturbed measurement, not confirmed
+     * B2
+     */
+    pilot_mock_glitch_voltage = PILOT_VOLTAGE_6;
+    pilot_mock_glitch_count = 1;
+    evse_process();
+
+    TEST_ASSERT_EQUAL(EVSE_STATE_B2, evse_get_state());
+    TEST_ASSERT_EQUAL(PILOT_MOCK_STATE_PWM, pilot_mock_state);
+    TEST_ASSERT_FALSE(ac_relay_mock_state);
+
+    /**
+     * EV require charging
+     * B2 -> C2
+     */
+    pilot_mock_up_voltage = PILOT_VOLTAGE_6;
+    evse_process();
+
+    TEST_ASSERT_EQUAL(EVSE_STATE_C2, evse_get_state());
+    TEST_ASSERT_EQUAL(PILOT_MOCK_STATE_PWM, pilot_mock_state);
+    TEST_ASSERT_TRUE(ac_relay_mock_state);
+
+    /**
+     * Single disturbed measurements, e.g. when relay switches
+     * C2
+     */
+    pilot_mock_glitch_voltage = PILOT_VOLTAGE_9;
+    pilot_mock_glitch_count = 1;
+    evse_process();
+
+    TEST_ASSERT_EQUAL(EVSE_STATE_C2, evse_get_state());
+    TEST_ASSERT_TRUE(ac_relay_mock_state);
+
+    pilot_mock_glitch_voltage = PILOT_VOLTAGE_12;
+    pilot_mock_glitch_count = 1;
+    evse_process();
+
+    TEST_ASSERT_EQUAL(EVSE_STATE_C2, evse_get_state());
+    TEST_ASSERT_TRUE(ac_relay_mock_state);
+
+    /**
+     * EV stop charging
+     * C2 -> B2
+     */
+    pilot_mock_up_voltage = PILOT_VOLTAGE_9;
+    evse_process();
+
+    TEST_ASSERT_EQUAL(EVSE_STATE_B2, evse_get_state());
+    TEST_ASSERT_EQUAL(PILOT_MOCK_STATE_PWM, pilot_mock_state);
+    TEST_ASSERT_FALSE(ac_relay_mock_state);
+}
+
+TEST(evse, relay_cycling)
+{
+    /**
+     * EV connect
+     * A -> B2
+     */
+    ev_connect_sequence();
+    pilot_mock_down_voltage_n12 = true;
+
+    /**
+     * EV start and stop charging, relay switch on 5 times within 1min
+     * B2 -> C2 -> B2
+     */
+    for (int i = 0; i < 5; i++) {
+        pilot_mock_up_voltage = PILOT_VOLTAGE_6;
+        evse_process();
+
+        TEST_ASSERT_EQUAL(EVSE_STATE_C2, evse_get_state());
+        TEST_ASSERT_EQUAL(PILOT_MOCK_STATE_PWM, pilot_mock_state);
+        TEST_ASSERT_TRUE(ac_relay_mock_state);
+
+        pilot_mock_up_voltage = PILOT_VOLTAGE_9;
+        evse_process();
+
+        TEST_ASSERT_EQUAL(EVSE_STATE_B2, evse_get_state());
+        TEST_ASSERT_EQUAL(PILOT_MOCK_STATE_PWM, pilot_mock_state);
+        TEST_ASSERT_FALSE(ac_relay_mock_state);
+    }
+
+    /**
+     * Relay would switch on 6th time within 1min
+     * B2 -> E
+     */
+    pilot_mock_up_voltage = PILOT_VOLTAGE_6;
+    evse_process();
+
+    TEST_ASSERT_EQUAL(EVSE_STATE_E, evse_get_state());
+    TEST_ASSERT_EQUAL(EVSE_ERR_RELAY_CYCLING_BIT, evse_get_error());
+    TEST_ASSERT_EQUAL(PILOT_MOCK_STATE_LOW, pilot_mock_state);
+    TEST_ASSERT_FALSE(ac_relay_mock_state);
+
+    /**
+     * Not cleared after 1min as other errors
+     * E
+     */
+    for (int i = 0; i < 4; i++) {
+        vTaskStepTick(pdMS_TO_TICKS(61000));
+        evse_process();
+
+        TEST_ASSERT_EQUAL(EVSE_STATE_E, evse_get_state());
+        TEST_ASSERT_FALSE(ac_relay_mock_state);
+    }
+
+    /**
+     * After 5min error cleared
+     * E -> A
+     */
+    vTaskStepTick(pdMS_TO_TICKS(61000));
+    evse_process();
+
+    TEST_ASSERT_EQUAL(EVSE_STATE_A, evse_get_state());
+    TEST_ASSERT_EQUAL(0, evse_get_error());
+    TEST_ASSERT_EQUAL(PILOT_MOCK_STATE_HIGH, pilot_mock_state);
+    TEST_ASSERT_FALSE(ac_relay_mock_state);
+}
+
+TEST(evse, relay_cycling_relay_kept_on)
+{
+    /**
+     * EV connect
+     * A -> B2
+     */
+    ev_connect_sequence();
+
+    /**
+     * EV require charging
+     * B2 -> C2
+     */
+    pilot_mock_up_voltage = PILOT_VOLTAGE_6;
+    pilot_mock_down_voltage_n12 = true;
+    evse_process();
+
+    TEST_ASSERT_EQUAL(EVSE_STATE_C2, evse_get_state());
+    TEST_ASSERT_TRUE(ac_relay_mock_state);
+
+    /**
+     * EVSE disable and enable, relay stays on, it is not counted
+     * C2 -> C1 -> C2
+     */
+    for (int i = 0; i < 10; i++) {
+        evse_set_enabled(false);
+        evse_process();
+
+        TEST_ASSERT_EQUAL(EVSE_STATE_C1, evse_get_state());
+        TEST_ASSERT_EQUAL(PILOT_MOCK_STATE_HIGH, pilot_mock_state);
+        TEST_ASSERT_TRUE(ac_relay_mock_state);
+
+        evse_set_enabled(true);
+        evse_process();
+
+        TEST_ASSERT_EQUAL(EVSE_STATE_C2, evse_get_state());
+        TEST_ASSERT_EQUAL(PILOT_MOCK_STATE_PWM, pilot_mock_state);
+        TEST_ASSERT_TRUE(ac_relay_mock_state);
+    }
+
+    TEST_ASSERT_EQUAL(0, evse_get_error());
+}
+
 TEST_GROUP_RUNNER(evse)
 {
     RUN_TEST_CASE(evse, ev_end_charging);
@@ -1024,4 +1195,7 @@ TEST_GROUP_RUNNER(evse)
     RUN_TEST_CASE(evse, under_power_limit_never_above);
     RUN_TEST_CASE(evse, under_power_limit_resume);
     RUN_TEST_CASE(evse, under_power_limit_change);
+    RUN_TEST_CASE(evse, pilot_disturbed_measurement);
+    RUN_TEST_CASE(evse, relay_cycling);
+    RUN_TEST_CASE(evse, relay_cycling_relay_kept_on);
 }

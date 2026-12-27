@@ -254,6 +254,7 @@ static const luaL_Reg lib[] = {
     { "ERRRCMSELFTESTFAULTBIT", NULL },
     { "ERRTEMPERATUREHIGHBIT", NULL },
     { "ERRTEMPERATUREFAULTBIT", NULL },
+    { "ERRRELAYCYCLINGBIT", NULL },
     // methods
     { "getstate", l_get_state },
     { "geterror", l_get_error },
@@ -346,6 +347,9 @@ int luaopen_evse(lua_State* L)
 
     lua_pushinteger(L, EVSE_ERR_TEMPERATURE_FAULT_BIT);
     lua_setfield(L, -2, "ERRTEMPERATUREFAULTBIT");
+
+    lua_pushinteger(L, EVSE_ERR_RELAY_CYCLING_BIT);
+    lua_setfield(L, -2, "ERRRELAYCYCLINGBIT");
 
     return 1;
 }
